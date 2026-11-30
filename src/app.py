@@ -5,19 +5,69 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+import hashlib
+import hmac
+import json
+import secrets
+import time
+from pathlib import Path
+
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response
+from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
-import os
-from pathlib import Path
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
-app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
-          "static")), name="static")
+app.mount("/static", StaticFiles(directory=current_dir / "static"), name="static")
+
+TEACHERS_FILE = current_dir / "teachers.json"
+PASSWORD_HASH_ITERATIONS = 600_000
+SESSION_TTL_SECONDS = 60 * 60
+active_sessions: dict[str, tuple[str, float]] = {}
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+def verify_teacher_password(username: str, password: str) -> bool:
+    config = json.loads(TEACHERS_FILE.read_text(encoding="utf-8"))
+    for teacher in config["teachers"]:
+        if teacher["username"] == username:
+            salt = bytes.fromhex(teacher["salt"])
+            expected_hash = bytes.fromhex(teacher["password_hash"])
+            actual_hash = hashlib.pbkdf2_hmac(
+                "sha256", password.encode("utf-8"), salt, PASSWORD_HASH_ITERATIONS
+            )
+            return hmac.compare_digest(actual_hash, expected_hash)
+    return False
+
+
+def get_session_username(session_id: str | None) -> str | None:
+    if session_id is None:
+        return None
+
+    session = active_sessions.get(session_id)
+    if session is None:
+        return None
+
+    username, expires_at = session
+    if expires_at <= time.time():
+        active_sessions.pop(session_id, None)
+        return None
+    return username
+
+
+def require_teacher(teacher_session: str | None = Cookie(default=None)) -> str:
+    username = get_session_username(teacher_session)
+    if username is None:
+        raise HTTPException(status_code=401, detail="Teacher login required")
+    return username
 
 # In-memory activity database
 activities = {
@@ -88,8 +138,59 @@ def get_activities():
     return activities
 
 
+@app.get("/auth/session")
+def get_auth_session(teacher_session: str | None = Cookie(default=None)):
+    return {"username": get_session_username(teacher_session)}
+
+
+@app.post("/auth/login")
+def login(
+    credentials: LoginRequest,
+    request: Request,
+    response: Response,
+):
+    if not verify_teacher_password(credentials.username, credentials.password):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    session_id = secrets.token_urlsafe(32)
+    active_sessions[session_id] = (
+        credentials.username,
+        time.time() + SESSION_TTL_SECONDS,
+    )
+    response.set_cookie(
+        key="teacher_session",
+        value=session_id,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="strict",
+    )
+    return {"username": credentials.username}
+
+
+@app.post("/auth/logout")
+def logout(
+    request: Request,
+    response: Response,
+    teacher_session: str | None = Cookie(default=None),
+):
+    if teacher_session is not None:
+        active_sessions.pop(teacher_session, None)
+    response.delete_cookie(
+        key="teacher_session",
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="strict",
+    )
+    return {"message": "Logged out"}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    _: str = Depends(require_teacher),
+):
     """Sign up a student for an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -111,7 +212,11 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    _: str = Depends(require_teacher),
+):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
